@@ -1,19 +1,18 @@
-import os
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import sys
-import pandas as pd
-import numpy as np
-from tvDatafeed import TvDatafeed, Interval
-from datetime import datetime
+import time
 import sqlite3
-from sqlite3 import Error
 import logging
-from logging.handlers import RotatingFileHandler
-from typing import Dict, Any, List
-import pytz
 import warnings
 from abc import ABC, abstractmethod
-import time
+from datetime import datetime
+from logging.handlers import RotatingFileHandler
+from sqlite3 import Error
+from typing import List
+
+import numpy as np
+import pandas as pd
+from tvDatafeed import TvDatafeed, Interval
+
 from symbols import symbols
 
 warnings.filterwarnings('ignore', message='.*SSL.*')
@@ -121,43 +120,45 @@ class IndicatorProcessor(ABC):
             if conn:
                 conn.close()
 
-    def process_symbol(self, symbol: str, timeframe: str):
-        if symbol == "FINNIFTY":
-            symbol = "CNXFINANCE"
-        print (f"Fetching : {symbol}")
-
-        retry = 0
-        while retry < 5:
-            try:
-                if retry > 1:
-                    self.tv = TvDatafeed()
-                interval = self.get_interval(timeframe)
-                data = self.tv.get_hist(
-                    symbol=symbol,
-                    exchange='NSE',
-                    interval=interval,
-                    n_bars=500
-                )
-                if data is None or data.empty:
-                    self.logger.error(f"No data received for {symbol}")
-                    retry += 1
-                    continue
-                
-                df = data.copy()
-                df['symbol'] = symbol
-                df = self.calculate_indicators(df)
-                
-                if self.save_to_db(df, timeframe):
-                    self.logger.info(f"Successfully saved {self.table_name} data for {symbol}")
-                else:
-                    self.logger.error(f"Failed to save {self.table_name} data for {symbol}")
-                break
-                    
-            except Exception as e:
-                self.logger.error(f"Error processing {symbol}: {str(e)}")
-                retry += 1
-                if retry < 2:
-                    time.sleep(0.2)
+        def process_symbol(self, symbol: str, timeframe: str, max_retries: int = 5) -> bool:
+            if symbol == "FINNIFTY":
+                symbol = "CNXFINANCE"
+            self.logger.info(f"Fetching: {symbol}")
+    
+            interval = self.get_interval(timeframe)
+            for attempt in range(1, max_retries + 1):
+                try:
+                    if attempt > 2:
+                        # reconnect after repeated failures
+                        self.tv = TvDatafeed()
+    
+                    data = self.tv.get_hist(
+                        symbol=symbol,
+                        exchange='NSE',
+                        interval=interval,
+                        n_bars=500
+                    )
+                    if data is None or data.empty:
+                        raise ValueError("no data received")
+    
+                    df = data.copy()
+                    df['symbol'] = symbol
+                    df = self.calculate_indicators(df)
+    
+                    if not self.save_to_db(df, timeframe):
+                        raise RuntimeError("failed to save to DB")
+    
+                    self.logger.info(f"Saved {self.table_name} data for {symbol}")
+                    return True
+    
+                except Exception as e:
+                    self.logger.warning(
+                        f"{symbol}: attempt {attempt}/{max_retries} failed: {e}"
+                    )
+                    time.sleep(min(2 * attempt, 10))
+    
+            self.logger.error(f"Giving up on {symbol} after {max_retries} attempts")
+            return False
 
     @abstractmethod
     def get_update_columns(self) -> List[str]:
@@ -534,11 +535,18 @@ class PriceLevelsProcessor(IndicatorProcessor):
                 'is_inside_bar', 'last_2_inside_bar_yday_h', 'last_2_inside_bar_yday_l',
                 'last_2_inside_bar_hh', 'last_2_inside_bar_ll', 'last_2_inside_bar_date']
 
-def process_timeframe(symbols: List[str], timeframe: str, processors: List[IndicatorProcessor]):
+def process_timeframe(symbols: List[str], timeframe: str,
+                      processors: List[IndicatorProcessor]):
+    ok, failed = 0, []
     for symbol in symbols:
         for processor in processors:
-            processor.process_symbol(symbol+"1!", timeframe)
-            processor.process_symbol(symbol, timeframe)
+            for sym in (symbol + "1!", symbol):
+                if processor.process_symbol(sym, timeframe):
+                    ok += 1
+                else:
+                    failed.append(sym)
+                time.sleep(0.5)  # be gentle with TradingView
+    return ok, failed
 
 def is_market_hours():
     now = datetime.now()
@@ -577,27 +585,38 @@ def is_market_hours():
     
     return market_open <= current_time <= market_close
 
-def main():
+def main() -> int:
     db_path = "market_data.db"
-    
-    # Initialize processor
-    price_levels_processor = PriceLevelsProcessor(db_path)
-    
-    processors = [price_levels_processor]
-    
-    current_time = datetime.now().time()
+    processors = [PriceLevelsProcessor(db_path)]
+
     for processor in processors:
         processor.clean_table()
 
-    timeframes = ['1d']
-    for timeframe in timeframes:
-        process_timeframe(symbols, timeframe, processors)
+    total_ok, total_failed = 0, []
+    for timeframe in ['1d']:
+        ok, failed = process_timeframe(symbols, timeframe, processors)
+        total_ok += ok
+        total_failed += failed
+
+    total = total_ok + len(total_failed)
+    print(f"Done: {total_ok}/{total} succeeded")
+    if total_failed:
+        print("Failed symbols:", ", ".join(total_failed))
+
+    # Fail the job if nothing worked, or too many failed.
+    # Some "XYZ1!" futures symbols may legitimately not exist, so allow some misses.
+    max_fail_ratio = 0.5
+    if total_ok == 0 or len(total_failed) / max(total, 1) > max_fail_ratio:
+        return 1
+    return 0
+
 
 if __name__ == '__main__':
     try:
-        main()
+        sys.exit(main())
     except KeyboardInterrupt:
         print("Stopping the process...")
+        sys.exit(130)
     except Exception as e:
-        print(f"Error occurred: {e}")
-        time.sleep(60)  # Wait for 1 minute before retry after error    
+        print(f"Fatal error: {e}")
+        sys.exit(1)
