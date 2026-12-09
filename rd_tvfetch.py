@@ -1,3 +1,4 @@
+import os
 import sys
 import time
 import sqlite3
@@ -44,10 +45,25 @@ def setup_logger(name: str, log_file: str, level=logging.INFO) -> logging.Logger
 
 class IndicatorProcessor(ABC):
     def __init__(self, db_path: str, table_name: str):
-        self.tv = TvDatafeed()
+        self.tv = self.create_client()
         self.db_path = db_path
         self.table_name = table_name
         self.logger = setup_logger(f'{table_name}_processor', f'{table_name}_processor.log')
+
+    @staticmethod
+    def create_client() -> TvDatafeed:
+        """Build a TvDatafeed client, authenticating when credentials exist.
+
+        Anonymous access is heavily rate-limited by TradingView and silently
+        drops the websocket ("Connection to remote host was lost"), which shows
+        up as "no data received". Supply TV_USERNAME / TV_PASSWORD to sign in
+        and avoid that; otherwise fall back to anonymous access.
+        """
+        username = os.environ.get('TV_USERNAME')
+        password = os.environ.get('TV_PASSWORD')
+        if username and password:
+            return TvDatafeed(username, password)
+        return TvDatafeed()
 
     @abstractmethod
     def calculate_indicators(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -129,9 +145,11 @@ class IndicatorProcessor(ABC):
         interval = self.get_interval(timeframe)
         for attempt in range(1, max_retries + 1):
             try:
-                if attempt > 2:
-                    # Reconnect after repeated failures
-                    self.tv = TvDatafeed()
+                if attempt > 1:
+                    # Reconnect after any failure: a dropped websocket or an
+                    # expired anonymous/authenticated token makes the current
+                    # client useless, so reusing it would just fail again.
+                    self.tv = self.create_client()
 
                 data = self.tv.get_hist(
                     symbol=symbol,
