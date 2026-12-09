@@ -135,7 +135,7 @@ class IndicatorProcessor(ABC):
             if conn:
                 conn.close()
 
-    def process_symbol(self, symbol: str, timeframe: str, max_retries: int = 5) -> bool:
+    def process_symbol(self, symbol: str, timeframe: str, max_retries: int = 2) -> bool:
         """Fetch, calculate and save one symbol. Returns True on success."""
         if symbol == "FINNIFTY":
             symbol = "CNXFINANCE"
