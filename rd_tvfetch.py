@@ -143,6 +143,13 @@ class IndicatorProcessor(ABC):
                     raise ValueError("no data received")
 
                 df = data.copy()
+
+                # tvDatafeed returns a timezone-aware (UTC) DatetimeIndex,
+                # but the indicator columns below are naive datetime64[ns].
+                # Strip the timezone so tz-aware values can be assigned/stored.
+                if isinstance(df.index, pd.DatetimeIndex) and df.index.tz is not None:
+                    df.index = df.index.tz_localize(None)
+
                 df['symbol'] = symbol
                 df = self.calculate_indicators(df)
 
