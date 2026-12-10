@@ -1,16 +1,10 @@
-name: Sync Weekly Market Data
+name: Sync Daily Market Data
 
 on:
-  workflow_dispatch:
-    inputs:
-      environment:
-        description: 'Target environment'
-        required: true
-        default: 'staging'
-        type: choice
-        options:
-          - staging
-          - production
+  schedule:
+    # 16:00 IST = 10:30 UTC, every day
+    - cron: '28 10 * * *'
+  workflow_dispatch: # Allows you to trigger the check manually
 
 jobs:
   sync-data:
@@ -48,23 +42,24 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install --upgrade --no-cache-dir git+https://github.com/rongardF/tvdatafeed.git
+          #pip install --upgrade --no-cache-dir git+https://github.com/rongardF/tvdatafeed.git
+          pip install --no-cache-dir tvdatafeed-enhanced
           echo "✓ Dependencies installed"
 
-      - name: Fetch weekly market data
+      - name: Fetch market data
         run: |
           echo "Running rd_tvfetch_W.py..."
           python rd_tvfetch_W.py
           echo "✓ Data fetch complete"
 
-      - name: Check market_data_weekly.db
+      - name: Check market_data.db
         run: |
-          if [ -f "market_data_weekly.db" ]; then
-            SIZE=$(du -h market_data_weekly.db | cut -f1)
-            ROWS=$(sqlite3 market_data_weekly.db "SELECT COUNT(*) FROM price_levels;" 2>/dev/null || echo "N/A")
-            echo "✓ market_data_weekly.db ready (size: $SIZE, rows: $ROWS)"
+          if [ -f "market_data.db" ]; then
+            SIZE=$(du -h market_data.db | cut -f1)
+            ROWS=$(sqlite3 market_data.db "SELECT COUNT(*) FROM price_levels;" 2>/dev/null || echo "N/A")
+            echo "✓ market_data.db ready (size: $SIZE, rows: $ROWS)"
           else
-            echo "ERROR: market_data_weekly.db not created"
+            echo "ERROR: market_data.db not created"
             exit 1
           fi
 
@@ -80,14 +75,14 @@ jobs:
           ssh-keyscan -H ${{ secrets.ORACLE_HOST }} >> ~/.ssh/known_hosts 2>/dev/null || true
           echo "✓ Host key added"
 
-      - name: Copy market_data_weekly.db to Oracle
+      - name: Copy market_data.db to Oracle
         run: |
-          echo "Syncing to: ${{ secrets.ORACLE_USER }}@${{ secrets.ORACLE_HOST }}:${{ secrets.ORACLE_DATA_PATH }}/market_data_weekly.db"
+          echo "Syncing to: ${{ secrets.ORACLE_USER }}@${{ secrets.ORACLE_HOST }}:${{ secrets.ORACLE_DATA_PATH }}/market_data.db"
           scp -i ~/.ssh/oracle_key \
             -o StrictHostKeyChecking=accept-new \
             -o ConnectTimeout=10 \
-            market_data_weekly.db \
-            ${{ secrets.ORACLE_USER }}@${{ secrets.ORACLE_HOST }}:${{ secrets.ORACLE_DATA_PATH }}/market_data_weekly.db
+            market_data.db \
+            ${{ secrets.ORACLE_USER }}@${{ secrets.ORACLE_HOST }}:${{ secrets.ORACLE_DATA_PATH }}/market_data.db
           echo "✓ Sync complete"
 
       - name: Cleanup SSH key
@@ -99,5 +94,5 @@ jobs:
       - name: Log completion
         if: success()
         run: |
-          echo "✓ Market data fetched and synced to Oracle (${{ github.event.inputs.environment }})"
+          echo "✓ Market data fetched and synced to Oracle"
           echo "Timestamp: $(date -u +'%Y-%m-%d %H:%M:%S UTC')"
